@@ -3,21 +3,30 @@
 
 Idea: the prize bar is an equal-weight buy-and-hold basket, so the bot starts
 as that basket (near fully invested, so a rally from the open is not missed)
-and only earns its keep by *leaving* it well: gross exposure steps down fast
-when a broad sell-off is confirmed by index drop + weak breadth, and steps
-back up slowly when recent momentum and breadth recover.  Every round trip
-pays fee + slippage + pool impact, so trades happen only on exposure-level
-changes (with hysteresis and cooldowns), never on small signal wiggles.
-Allocation stays near equal weight with a clipped relative-momentum tilt,
-applied only when exposure itself changes.
+and only earns its keep by *leaving* it well: gross exposure steps down when
+a broad sell-off is confirmed by index drop + weak breadth (but not on an
+ordinary pullback while the index sits well above its start), and steps back
+up when the index recovers toward its start or momentum + breadth confirm.
+Allocation stays near equal weight, rotated by trend regime toward low-beta
+names in a downtrend and high-beta names in an uptrend.  Every round trip
+pays fee + slippage + pool impact, so trades happen only on exposure or
+regime changes (with hysteresis and cooldowns), never on signal wiggles.
 """
 import json
 import math
 import sys
 
-LEVELS = [0.15, 0.35, 0.65, 0.99]   # gross-exposure ladder, low -> high
+LEVELS = [0.10, 0.30, 0.60, 0.99]   # gross-exposure ladder, low -> high
 START_LEVEL = 3
 SLIP_CAP_BPS = 10_000                # execution certainty; modelled cost is fixed
+# Prior betas vs the basket by asset type (large-cap / LST near 1, memecoins
+# above, WETH below); blended with realised beta as history accumulates.
+BETA_PRIOR = {"WETH": 0.75, "SOL": 1.0, "JITOSOL": 1.0, "WIF": 1.25,
+              "POPCAT": 1.35, "FARTCOIN": 1.35, "RAY": 1.30}
+BETA_TILT_DOWN = 0.5                 # beta rotation strength, downtrend
+BETA_TILT_UP = 1.6                   # ... and uptrend (only top places pay,
+                                     # so upside variance is worth buying)
+REGIME_ENTER = 0.04                  # 24h return that declares a trend
 
 
 class Bot:
@@ -34,6 +43,9 @@ class Bot:
         self.index_hist = []                          # equal-weight index level
         self.level = START_LEVEL
         self.last_change = -10_000
+        self.regime = 0              # -1 downtrend, 0 neutral, +1 uptrend
+        self.last_alloc = -10_000
+        self.pending_gross = None    # buy leg deferred behind a sell leg
         self.started = False
         self.peak_equity = None
         self.seq = -1
@@ -78,18 +90,72 @@ class Bot:
         m = sum(rs) / len(rs)
         return math.sqrt(sum((r - m) ** 2 for r in rs) / len(rs))
 
+    def _beta(self, symbol):
+        """Realised beta vs the index (last <=72 bars), shrunk to the prior."""
+        prior = BETA_PRIOR.get(symbol, 1.0)
+        c, h = self.closes[symbol], self.index_hist
+        n = min(len(c), len(h), 73)
+        if n < 21:
+            return prior
+        xs, ys = [], []
+        for i in range(len(h) - n + 1, len(h)):
+            if c[i] and c[i - 1] and h[i] > 0 and h[i - 1] > 0:
+                xs.append(math.log(h[i] / h[i - 1]))
+                ys.append(math.log(c[i] / c[i - 1]))
+        if len(xs) < 20:
+            return prior
+        mx = sum(xs) / len(xs)
+        var = sum((x - mx) ** 2 for x in xs)
+        if var <= 0:
+            return prior
+        my = sum(ys) / len(ys)
+        beta = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / var
+        beta = max(0.3, min(2.0, beta))
+        w = len(xs) / (len(xs) + 36.0)       # prior keeps real weight
+        return w * beta + (1.0 - w) * prior
+
+    def _update_regime(self):
+        """Trend regime with wide hysteresis, from the 24h index return.
+
+        24h only: a 12h fallback flips on the first noisy half-day and the
+        rotation it triggers is undone before it can pay for itself.
+        """
+        r = self._ret(24)
+        if r is None:
+            return False
+        old = self.regime
+        if self.regime == 0:
+            if r <= -REGIME_ENTER:
+                self.regime = -1
+            elif r >= REGIME_ENTER:
+                self.regime = 1
+        elif self.regime == -1:
+            if r >= REGIME_ENTER:
+                self.regime = 1
+            elif r >= -0.01:
+                self.regime = 0
+        else:
+            if r <= -REGIME_ENTER:
+                self.regime = -1
+            elif r <= 0.01:
+                self.regime = 0
+        return self.regime != old
+
     # ---------- target weights ----------
     def _weights(self, gross):
-        """Near-equal weights with a clipped 24h relative-momentum tilt."""
+        """Near-equal weights, rotated by regime beta.
+
+        Staying near fully invested matches buy-and-hold's gross; the edge
+        is *which* names carry it: low-beta names in a downtrend (they fall
+        less), high-beta names in an uptrend (they rise more).  Rotation
+        happens only on regime/gross changes, so its cost stays small.
+        """
         raw = {}
-        idx24 = self._ret(24)
+        tilt_k = BETA_TILT_UP if self.regime > 0 else BETA_TILT_DOWN
         for s in self.symbols:
-            c = self.closes[s]
-            tilt = 1.0
-            if idx24 is not None and len(c) > 24 and c[-1] and c[-25]:
-                rel = (c[-1] / c[-25] - 1.0) - idx24
-                tilt = 1.0 + max(-0.30, min(0.30, 2.0 * rel))
-            raw[s] = tilt
+            # No relative-momentum tilt: swept in simulation, it added
+            # turnover without margin in either direction.
+            raw[s] = math.exp(tilt_k * self.regime * (self._beta(s) - 1.0))
         total = sum(raw.values()) or 1.0
         cap = min(0.22, self.max_weight * 0.92)
         w = {s: gross * raw[s] / total for s in self.symbols}
@@ -122,25 +188,38 @@ class Bot:
         # Thresholds are deliberately deep: shallow pullbacks inside an
         # uptrend must not shake the bot out of the basket, because the
         # round trip plus a slow re-entry costs more than the dip.
-        if r0 <= -0.07 or (r12 is not None and r12 <= -0.075) or dd >= 0.13:
+        # Profit cushion: with the index well above its start, an ordinary
+        # pullback is not a sell signal -- cutting there and rebuying the
+        # recovery is the classic way to donate a rally to buy-and-hold.
+        # Only a genuine crash (or equity drawdown) overrides the cushion.
+        cushion = r0 >= 0.03
+        if dd >= 0.12 or (r0 <= -0.055) \
+                or (r12 is not None and r12 <= -0.06 and not cushion):
             return 0
-        if (r12 is not None and r12 <= -0.04) or (r0 <= -0.03 and weak) \
-                or (r6 is not None and r6 <= -0.035 and weak):
+        if not cushion and ((r12 is not None and r12 <= -0.03)
+                            or (r0 <= -0.02 and weak)
+                            or (r6 is not None and r6 <= -0.025 and weak)):
             return min(self.level, 1)
-        if (r12 is not None and r12 <= -0.025 and weak) \
-                or (r24 is not None and r24 <= -0.045 and weak):
+        if not cushion and ((r12 is not None and r12 <= -0.015 and weak)
+                            or (r24 is not None and r24 <= -0.035 and weak)):
             return min(self.level, 2)
-        # Re-risk faster than v1: fresh momentum + breadth steps up, and a
-        # strong 12h thrust may skip a rung.  Missing a recovery is the
-        # expensive error when the bar to beat is buy-and-hold.
-        if self.level < START_LEVEL and strong:
-            if r12 is not None and r12 >= 0.03:
-                return min(START_LEVEL, self.level + 2)
-            if r6 is not None and r6 >= 0.006:
+        # Re-risk one rung on fresh momentum + breadth, but only once the
+        # crash conditions above have actually cleared: re-entering while
+        # r0 is still past the crash line just gets cut again next bar.
+        # Also step back up after a long stay at a low rung with no fresh
+        # sell signal, so the bot cannot sit out a whole recovery.
+        if self.level < START_LEVEL:
+            # The stop was false: index back near its start, rejoin fully
+            # one rung at a time regardless of breadth.
+            if r0 >= -0.005:
                 return self.level + 1
-            if r12 is not None and r12 >= 0.012:
-                return self.level + 1
-            if r0 >= -0.01 and (r12 is None or r12 > -0.005):
+            if r0 > -0.045 and strong:
+                if r6 is not None and r6 >= 0.008:
+                    return self.level + 1
+                if r12 is not None and r12 >= 0.015:
+                    return self.level + 1
+            if r0 > -0.06 and self.seq - self.last_change >= 18 \
+                    and not weak and (r12 is None or r12 > -0.02):
                 return self.level + 1
         return self.level
 
@@ -154,9 +233,10 @@ class Bot:
         return (pos["qty"] * int(bar["c"]) * 10 ** self.quote_scale
                 // 10 ** (m["qty_scale"] + m["price_scale"]))
 
-    def _orders_toward(self, state, gross, split_first=False):
+    def _orders_toward(self, state, gross, split_first=False, weights=None):
         equity, cash = state["equity"], state["cash"]
-        weights = self._weights(gross)
+        if weights is None:
+            weights = self._weights(gross)
         sells, buys = [], []
         for s in self.symbols:
             if state["latest"].get(s) is None:
@@ -177,7 +257,12 @@ class Bot:
                     buys.append([s, amt])
         orders = list(sells)
         if sells:
-            return orders          # proceeds land next bar; buys follow then
+            # Proceeds land next bar; remember the buy leg (with the exact
+            # target weights, so next bar's signals cannot undo the trade)
+            # so a pure allocation rotation still completes.
+            if buys:
+                self.pending_gross = (gross, dict(weights))
+            return orders
         budget = int(cash * 0.995)
         total = sum(a for _, a in buys)
         if total > budget and total > 0:
@@ -220,7 +305,9 @@ class Bot:
                 return []
             self.started = True
             self.last_change = self.seq
+            self.last_alloc = self.seq
             return self._orders_toward(state, LEVELS[START_LEVEL], split_first=True)
+        regime_changed = self._update_regime()
         want = self._desired_level(equity)
         # Volatility trim only when the trend is also down: trimming a
         # volatile rally just donates the upside to buy-and-hold.  The trim
@@ -238,12 +325,21 @@ class Bot:
             self.level, self.last_change = want, self.seq
             return self._orders_toward(state, gross)
         if want > self.level:
-            if self.seq - self.last_change < 6:
+            # False stop (index back at/above start): rejoin after 3 bars,
+            # not 8 -- an 8-bar wait donates the whole recovery leg.
+            cooldown = 3 if self.index_hist[-1] >= 0.995 else 8
+            if self.seq - self.last_change < cooldown:
                 return []
             self.level, self.last_change = want, self.seq
             return self._orders_toward(state, gross)
-        # same rung: only fix a large drift (e.g. after a vol trim lifts,
-        # or a buy leg was rejected while sells filled)
+        # Same rung: complete a deferred buy leg first, then rotate the
+        # allocation if the trend regime flipped, then fix large drift.
+        if self.pending_gross is not None:
+            (pending, weights), self.pending_gross = self.pending_gross, None
+            return self._orders_toward(state, pending, weights=weights)
+        if regime_changed and self.seq - self.last_alloc >= 16:
+            self.last_alloc = self.seq
+            return self._orders_toward(state, gross)
         if abs(cur - gross) > 0.09 and self.seq - self.last_change >= 6:
             self.last_change = self.seq
             return self._orders_toward(state, gross)
