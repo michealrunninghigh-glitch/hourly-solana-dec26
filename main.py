@@ -118,22 +118,29 @@ class Bot:
         dd = 0.0
         if self.peak_equity:
             dd = 1.0 - equity / self.peak_equity
-        # crash / decisive de-risk first: these may jump several rungs
-        if r0 <= -0.055 or (r12 is not None and r12 <= -0.06) or dd >= 0.12:
+        # Crash / decisive de-risk first: these may jump several rungs.
+        # Thresholds are deliberately deep: shallow pullbacks inside an
+        # uptrend must not shake the bot out of the basket, because the
+        # round trip plus a slow re-entry costs more than the dip.
+        if r0 <= -0.07 or (r12 is not None and r12 <= -0.075) or dd >= 0.13:
             return 0
-        if (r12 is not None and r12 <= -0.03) or (r0 <= -0.02 and weak) \
-                or (r6 is not None and r6 <= -0.025 and weak):
+        if (r12 is not None and r12 <= -0.04) or (r0 <= -0.03 and weak) \
+                or (r6 is not None and r6 <= -0.035 and weak):
             return min(self.level, 1)
-        if (r12 is not None and r12 <= -0.015 and weak) \
-                or (r24 is not None and r24 <= -0.035 and weak):
+        if (r12 is not None and r12 <= -0.025 and weak) \
+                or (r24 is not None and r24 <= -0.045 and weak):
             return min(self.level, 2)
-        # re-risk: one rung at a time, needs fresh momentum + breadth
-        if self.level < START_LEVEL:
-            if r6 is not None and r6 >= 0.010 and strong:
+        # Re-risk faster than v1: fresh momentum + breadth steps up, and a
+        # strong 12h thrust may skip a rung.  Missing a recovery is the
+        # expensive error when the bar to beat is buy-and-hold.
+        if self.level < START_LEVEL and strong:
+            if r12 is not None and r12 >= 0.03:
+                return min(START_LEVEL, self.level + 2)
+            if r6 is not None and r6 >= 0.006:
                 return self.level + 1
-            if r12 is not None and r12 >= 0.02 and strong:
+            if r12 is not None and r12 >= 0.012:
                 return self.level + 1
-            if r0 >= 0.0 and strong and (r12 is None or r12 > -0.005):
+            if r0 >= -0.01 and (r12 is None or r12 > -0.005):
                 return self.level + 1
         return self.level
 
@@ -215,11 +222,15 @@ class Bot:
             self.last_change = self.seq
             return self._orders_toward(state, LEVELS[START_LEVEL], split_first=True)
         want = self._desired_level(equity)
-        # volatility trim: target only, exposure returns as vol normalises
+        # Volatility trim only when the trend is also down: trimming a
+        # volatile rally just donates the upside to buy-and-hold.  The trim
+        # applies to the target only, so exposure returns by itself when
+        # volatility normalises.
         gross = LEVELS[want]
         vol = self._vol()
-        if vol > 0.007:
-            gross *= max(0.75, 1.0 - (vol - 0.007) * 18.0)
+        r24 = self._ret(24)
+        if vol > 0.009 and r24 is not None and r24 < 0:
+            gross *= max(0.80, 1.0 - (vol - 0.009) * 14.0)
         cur = self._gross_now(state)
         if want < self.level:
             if self.seq - self.last_change < 4 and want > 0:
@@ -227,7 +238,7 @@ class Bot:
             self.level, self.last_change = want, self.seq
             return self._orders_toward(state, gross)
         if want > self.level:
-            if self.seq - self.last_change < 10:
+            if self.seq - self.last_change < 6:
                 return []
             self.level, self.last_change = want, self.seq
             return self._orders_toward(state, gross)
