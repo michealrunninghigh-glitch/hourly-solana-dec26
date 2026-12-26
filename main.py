@@ -27,6 +27,7 @@ BETA_TILT_DOWN = 0.5                 # beta rotation strength, downtrend
 BETA_TILT_UP = 1.6                   # ... and uptrend (only top places pay,
                                      # so upside variance is worth buying)
 REGIME_ENTER = 0.04                  # 24h return that declares a trend
+STAY_BARS = 14                       # low-rung stay before stepping back up
 
 
 class Bot:
@@ -218,7 +219,7 @@ class Bot:
                     return self.level + 1
                 if r12 is not None and r12 >= 0.015:
                     return self.level + 1
-            if r0 > -0.06 and self.seq - self.last_change >= 18 \
+            if r0 > -0.06 and self.seq - self.last_change >= STAY_BARS \
                     and not weak and (r12 is None or r12 > -0.02):
                 return self.level + 1
         return self.level
